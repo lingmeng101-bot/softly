@@ -802,3 +802,87 @@ def test_httpcloak_calls_are_serialized(monkeypatch):
 
     run(scenario())
     assert peak == 1  # httpcloak 的线程调用必须串行
+
+
+def test_pw_op_converts_timeout_to_tier_fail():
+    async def slow():
+        await asyncio.sleep(5)
+
+    async def scenario():
+        with pytest.raises(fetcher._TierFail) as exc:
+            await fetcher._pw_op(slow(), "op", 0.05)
+        return exc.value.reason
+
+    # CDP 调用超时必须转成层失败，而不是挂死整轮抓取
+    assert "卡死" in run(scenario())
+
+
+def test_page_html_retries_while_navigating(monkeypatch):
+    slept = []
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+
+    monkeypatch.setattr(fetcher.asyncio, "sleep", fake_sleep)
+
+    class Page:
+        def __init__(self):
+            self.n = 0
+
+        async def content(self):
+            self.n += 1
+            if self.n < 3:
+                raise RuntimeError("Unable to retrieve content because the page is navigating and changing the content")
+            return "<html>ok</html>"
+
+    page = Page()
+    assert run(fetcher._page_html(page, 1)) == "<html>ok</html>"
+    assert page.n == 3 and slept == [1, 1]
+
+
+def test_page_html_gives_up_after_persistent_navigating(monkeypatch):
+    async def fake_sleep(sec):
+        pass
+
+    monkeypatch.setattr(fetcher.asyncio, "sleep", fake_sleep)
+
+    class Page:
+        async def content(self):
+            raise RuntimeError("the page is navigating")
+
+    with pytest.raises(fetcher._TierFail):
+        run(fetcher._page_html(Page(), 1))
+
+
+def test_tier_playwright_returns_response_even_if_close_wedges(monkeypatch):
+    monkeypatch.setattr(fetcher, "_PW_OP_TIMEOUT", 0.2)
+
+    class WedgyClosePage:
+        url = "https://x.example/"
+
+        async def goto(self, url, **kwargs):
+            import types
+
+            return types.SimpleNamespace(status=200, headers={"content-type": "text/html; charset=utf-8"})
+
+        async def content(self):
+            return _normal_html()
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        async def close(self):
+            await asyncio.sleep(5)  # 模拟驱动卡死
+
+    browser = _FakeBrowser(WedgyClosePage())
+    monkeypatch.setattr(fetcher, "_ensure_browser", async_call(lambda route: browser))
+
+    async def scenario():
+        rt = fetcher._runtime()
+        rt.pw_browsers["direct"] = browser
+        return await fetcher._tier_playwright("https://x.example/", None, config.Route.DIRECT), rt
+
+    res, rt = run(scenario())
+    assert res.status_code == 200 and "ok" in res.text
+    # 卡死的浏览器被移出缓存，后续请求自动重建
+    assert "direct" not in rt.pw_browsers

@@ -405,6 +405,50 @@ async def _tier_httpcloak(url: str, headers, route):
 
 # ---------------- T3：playwright ----------------
 
+# 挑战页可能处于自我导航中（JS 设 cookie 后 reload），此刻 CDP 调用可能永不返回。
+# 所有浏览器操作加客户端侧超时：卡死判层失败并丢弃浏览器重建，绝不挂死整轮抓取。
+_PW_OP_TIMEOUT = 15
+
+
+async def _pw_op(coro, what: str, timeout: float | None = None):
+    seconds = _PW_OP_TIMEOUT if timeout is None else timeout
+    try:
+        return await asyncio.wait_for(coro, timeout=seconds)
+    except TimeoutError as e:
+        raise _TierFail(f"playwright 卡死({what}) >{seconds}s") from e
+
+
+def _navigating(e: BaseException) -> bool:
+    # 挑战页 reload 进行中时 content 会报 "page is navigating"，属暂时状态
+    return "navigating" in str(e).lower()
+
+
+async def _page_html(page, timeout: float) -> str:
+    for _ in range(3):
+        try:
+            return await _pw_op(page.content(), "content", timeout)
+        except _TierFail:
+            raise  # 卡死不重试：驱动已无响应
+        except Exception as e:
+            if not _navigating(e):
+                raise
+            await asyncio.sleep(1)
+    raise _TierFail("playwright content: 页面持续导航中")
+
+
+def _poison_browser(rt: _Runtime, key: str, why: str) -> None:
+    # 浏览器/驱动疑似卡死：移出缓存后台关闭，下次请求按需重建
+    browser = rt.pw_browsers.pop(key, None)
+    if browser is None:
+        return
+    log.warning("[降级] playwright 浏览器疑似卡死，丢弃重建: %s", why)
+
+    async def _close():
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(browser.close(), timeout=5)
+
+    asyncio.get_running_loop().create_task(_close())
+
 
 async def _ensure_browser(route):
     key = _leg_of(route)
@@ -426,19 +470,25 @@ async def _ensure_browser(route):
             return browser
         try:
             if rt.pw is None:
-                rt.pw = await async_playwright().start()
+                rt.pw = await asyncio.wait_for(async_playwright().start(), timeout=30)
             args = ["--disable-blink-features=AutomationControlled"]
             # 代理在 launch 时绑定，直连与代理需分别启动浏览器实例
             if key == LEG_PROXY:
-                browser = await rt.pw.chromium.launch(
-                    headless=config.PLAYWRIGHT_HEADLESS,
-                    args=args,
-                    proxy={"server": config.PROXY_HTTP},
+                browser = await asyncio.wait_for(
+                    rt.pw.chromium.launch(
+                        headless=config.PLAYWRIGHT_HEADLESS,
+                        args=args,
+                        proxy={"server": config.PROXY_HTTP},
+                    ),
+                    timeout=60,
                 )
             else:
                 # 直连时禁用浏览器自身的系统代理
                 args.append("--no-proxy-server")
-                browser = await rt.pw.chromium.launch(headless=config.PLAYWRIGHT_HEADLESS, args=args)
+                browser = await asyncio.wait_for(
+                    rt.pw.chromium.launch(headless=config.PLAYWRIGHT_HEADLESS, args=args),
+                    timeout=60,
+                )
             rt.pw_browsers[key] = browser
         except Exception as e:
             rt.pw_broken[key] = f"{type(e).__name__}: {_short(e)}"
@@ -449,7 +499,11 @@ async def _ensure_browser(route):
 
 async def _tier_playwright(url: str, headers, route):
     browser = await _ensure_browser(route)
+    key = _leg_of(route)
+    rt = _runtime()
+    wedged = ""
     ctx = None
+    res = None
     try:
         state = config.PLAYWRIGHT_STORAGE_STATE
         if state and not os.path.isabs(state):
@@ -462,21 +516,25 @@ async def _tier_playwright(url: str, headers, route):
                 kw["storage_state"] = state
             if ua:
                 kw["user_agent"] = ua
-            ctx = await browser.new_context(**kw)
-            page = await ctx.new_page()
+            ctx = await _pw_op(browser.new_context(**kw), "new_context")
+            page = await _pw_op(ctx.new_page(), "new_page")
         else:
-            page = await browser.new_page()
+            page = await _pw_op(browser.new_page(), "new_page")
         try:
-            resp = await page.goto(url, wait_until=config.PLAYWRIGHT_WAIT, timeout=config.PLAYWRIGHT_TIMEOUT_MS)
+            resp = await _pw_op(
+                page.goto(url, wait_until=config.PLAYWRIGHT_WAIT, timeout=config.PLAYWRIGHT_TIMEOUT_MS),
+                "goto",
+                config.PLAYWRIGHT_TIMEOUT_MS / 1000 + 10,
+            )
             status = resp.status if resp else 200
-            html = await page.content()
-            # 挑战页返回 403 是常态，给浏览器留出执行 JS 并重载的时间
+            html = await _page_html(page, _PW_OP_TIMEOUT)
+            # 挑战页返回 403/412 是常态，给浏览器留出执行 JS 并重载的时间
             if status in config.BLOCKED_CODES or _page_challenge(html):
                 waited = 0
                 while waited < config.PLAYWRIGHT_CHALLENGE_WAIT:
-                    await page.wait_for_timeout(1000)
+                    await _pw_op(page.wait_for_timeout(1000), "wait", 5)
                     waited += 1
-                    html = await page.content()
+                    html = await _page_html(page, _PW_OP_TIMEOUT)
                     if not _page_challenge(html):
                         status = 200
                         break
@@ -489,13 +547,24 @@ async def _tier_playwright(url: str, headers, route):
                 dict(resp.headers if resp else {}),
             )
         finally:
-            await page.close()
-            if ctx is not None:
-                await ctx.close()
-    except _TierFail:
+            try:
+                await _pw_op(page.close(), "page.close")
+                if ctx is not None:
+                    await _pw_op(ctx.close(), "ctx.close")
+            except _TierFail as e:
+                # 响应已到手，清理卡死不浪费本次结果；丢弃浏览器防污染后续请求
+                wedged = e.reason
+            except Exception as e:
+                log.warning("[降级] playwright 页面清理失败（忽略）: %s", _short(e))
+    except _TierFail as e:
+        if e.reason.startswith("playwright 卡死"):
+            wedged = e.reason
         raise
     except Exception as e:
         raise _TierFail(f"error {type(e).__name__}: {_short(e)}") from e
+    finally:
+        if wedged:
+            _poison_browser(rt, key, wedged)
     _classify(res, "playwright")
     return res
 
@@ -688,14 +757,14 @@ async def close_all() -> None:
     rt.cloak_sessions.clear()
     for browser in rt.pw_browsers.values():
         with contextlib.suppress(Exception):
-            await browser.close()
+            await asyncio.wait_for(browser.close(), timeout=10)
     rt.pw_browsers.clear()
     rt.pw_broken.clear()  # 允许下次重新尝试启动
     rt.browser_locks.clear()
     rt.proxy_down = False  # 下一轮重新判定
     if rt.pw is not None:
         try:
-            await rt.pw.stop()
+            await asyncio.wait_for(rt.pw.stop(), timeout=10)
         finally:
             rt.pw = None
     _runtimes.pop(loop, None)

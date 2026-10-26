@@ -109,7 +109,11 @@ TARGETS: dict[str, Target] = {
     # 校园网直连更稳定；经代理出口可能触发校园风控
     "ahszu": Target("https://www.ahszu.edu.cn/xxxw/tzgg.htm", route=Route.DIRECT),
     "xsyu": Target("https://www.xsyu.edu.cn/xwzx/tzgg.htm", route=Route.DIRECT),
-    "wfust": Target("https://www.wfust.edu.cn/xwlistnew.jsp?urltype=tree.TreeTempUrl&wbtreeid=1106", route=Route.DIRECT),
+    "wfust": Target(
+        "https://www.wfust.edu.cn/xwlistnew.jsp?urltype=tree.TreeTempUrl&wbtreeid=1106",
+        route=Route.DIRECT,
+        max_pages=10,
+    ),
     "30aitool.com": Target("https://www.30aitool.com/wp-json/wp/v2/tool"),
 }
 # skills.qiaomu.ai：按分类抓技能列表（详情页不抓）

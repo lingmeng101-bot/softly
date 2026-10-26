@@ -164,7 +164,7 @@ class _Runtime:
         self.pw: Any = None
         self.pw_browsers: dict[str, Any] = {}
         self.pw_broken: dict[str, str] = {}
-        self.browser_locks: dict[str, asyncio.Lock] = {}
+        self.browser_lock = asyncio.Lock()
         self.httpcloak_lock = asyncio.Lock()
         self.proxy_down = False
 
@@ -436,18 +436,23 @@ async def _page_html(page, timeout: float) -> str:
     raise _TierFail("playwright content: 页面持续导航中")
 
 
-def _poison_browser(rt: _Runtime, key: str, why: str) -> None:
-    # 浏览器/驱动疑似卡死：移出缓存后台关闭，下次请求按需重建
-    browser = rt.pw_browsers.pop(key, None)
-    if browser is None:
-        return
-    log.warning("[降级] playwright 浏览器疑似卡死，丢弃重建: %s", why)
-
-    async def _close():
+async def _poison_browser(rt: _Runtime, key: str, why: str) -> None:
+    # 浏览器疑似卡死：在浏览器生命周期锁内关闭并移出缓存；
+    # 若这是最后一个浏览器，driver 大概率也已卡死，一并停掉重建。
+    async with rt.browser_lock:
+        browser = rt.pw_browsers.pop(key, None)
+        if browser is None:
+            return
+        log.warning("[降级] playwright 浏览器疑似卡死，丢弃重建: %s", why)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(browser.close(), timeout=5)
-
-    asyncio.get_running_loop().create_task(_close())
+        if not rt.pw_browsers and rt.pw is not None:
+            pw = rt.pw
+            rt.pw = None
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(pw.stop(), timeout=10)
+            # driver 已重建，清掉此前的启动失败标记，允许下次重试
+            rt.pw_broken.clear()
 
 
 async def _ensure_browser(route):
@@ -459,9 +464,8 @@ async def _ensure_browser(route):
     browser = rt.pw_browsers.get(key)
     if browser is not None:
         return browser
-    # 并发下可能有多个任务同时首次进入：锁内二次检查，避免重复启动/泄漏浏览器
-    lock = rt.browser_locks.setdefault(key, asyncio.Lock())
-    async with lock:
+    # 浏览器与 driver 的生命周期由一把锁串行化：避免并发重复启动，也避免 poison 与 launch 交错
+    async with rt.browser_lock:
         broken = rt.pw_broken.get(key)
         if broken:
             raise _TierFail("playwright 不可用: " + broken)
@@ -564,7 +568,7 @@ async def _tier_playwright(url: str, headers, route):
         raise _TierFail(f"error {type(e).__name__}: {_short(e)}") from e
     finally:
         if wedged:
-            _poison_browser(rt, key, wedged)
+            await _poison_browser(rt, key, wedged)
     _classify(res, "playwright")
     return res
 
@@ -755,16 +759,16 @@ async def close_all() -> None:
             # httpcloak 的 close 是同步的（只释放本地资源）
             session.close()
     rt.cloak_sessions.clear()
-    for browser in rt.pw_browsers.values():
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(browser.close(), timeout=10)
-    rt.pw_browsers.clear()
-    rt.pw_broken.clear()  # 允许下次重新尝试启动
-    rt.browser_locks.clear()
+    async with rt.browser_lock:
+        for browser in rt.pw_browsers.values():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(browser.close(), timeout=10)
+        rt.pw_browsers.clear()
+        rt.pw_broken.clear()  # 允许下次重新尝试启动
+        if rt.pw is not None:
+            try:
+                await asyncio.wait_for(rt.pw.stop(), timeout=10)
+            finally:
+                rt.pw = None
     rt.proxy_down = False  # 下一轮重新判定
-    if rt.pw is not None:
-        try:
-            await asyncio.wait_for(rt.pw.stop(), timeout=10)
-        finally:
-            rt.pw = None
     _runtimes.pop(loop, None)

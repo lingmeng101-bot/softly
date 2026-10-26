@@ -886,3 +886,54 @@ def test_tier_playwright_returns_response_even_if_close_wedges(monkeypatch):
     assert res.status_code == 200 and "ok" in res.text
     # 卡死的浏览器被移出缓存，后续请求自动重建
     assert "direct" not in rt.pw_browsers
+
+
+def test_poison_browser_stops_driver_when_last():
+    stopped = []
+
+    class FakeBrowser:
+        async def close(self):
+            pass
+
+    class FakePW:
+        async def stop(self):
+            stopped.append(True)
+
+    async def scenario():
+        rt = fetcher._runtime()
+        rt.pw = FakePW()
+        rt.pw_browsers["direct"] = FakeBrowser()
+        await fetcher._poison_browser(rt, "direct", "wedged")
+        return rt.pw, dict(rt.pw_browsers)
+
+    pw, browsers = run(scenario())
+    # 最后一个浏览器被丢弃时，driver 也要停掉重建，避免下一次 launch 撞死 driver
+    assert pw is None
+    assert browsers == {}
+    assert stopped == [True]
+
+
+def test_poison_browser_keeps_driver_when_other_leg_alive():
+    stopped = []
+
+    class FakeBrowser:
+        async def close(self):
+            pass
+
+    class FakePW:
+        async def stop(self):
+            stopped.append(True)
+
+    async def scenario():
+        rt = fetcher._runtime()
+        rt.pw = FakePW()
+        rt.pw_browsers["direct"] = FakeBrowser()
+        rt.pw_browsers["proxy"] = FakeBrowser()
+        await fetcher._poison_browser(rt, "direct", "wedged")
+        return rt.pw, dict(rt.pw_browsers)
+
+    pw, browsers = run(scenario())
+    # 还有一个 leg 的浏览器在用：只丢弃卡死的那个，不能停共享 driver
+    assert pw is not None
+    assert set(browsers) == {"proxy"}
+    assert stopped == []

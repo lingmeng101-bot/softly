@@ -108,7 +108,12 @@ TARGETS: dict[str, Target] = {
     "books": Target("https://books.toscrape.com/"),
     # 校园网直连更稳定；经代理出口可能触发校园风控
     "ahszu": Target("https://www.ahszu.edu.cn/xxxw/tzgg.htm", route=Route.DIRECT),
-    "xsyu": Target("https://www.xsyu.edu.cn/xwzx/tzgg.htm", route=Route.DIRECT, max_pages=10),
+    "xsyu": Target(
+        "https://www.xsyu.edu.cn/xwzx/tzgg.htm",
+        route=Route.DIRECT,
+        max_pages=10,
+        fetch_detail=True,
+    ),
     "wfust": Target(
         "https://www.wfust.edu.cn/xwlistnew.jsp?urltype=tree.TreeTempUrl&wbtreeid=1106",
         route=Route.DIRECT,

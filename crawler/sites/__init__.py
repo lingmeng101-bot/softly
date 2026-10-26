@@ -1,11 +1,12 @@
 from types import ModuleType
 from urllib.parse import urlparse
 
-from . import ahszu, aitool30, books, ezsub, generic, qiaomu, xsyu
+from . import ahszu, aitool30, books, ezsub, generic, qiaomu, wfust, xsyu
 
 PARSERS: dict[str, ModuleType] = {
     "ahszu.edu.cn": ahszu,
     "xsyu.edu.cn": xsyu,
+    "wfust.edu.cn": wfust,
     "books.toscrape.com": books,
     "30aitool.com": aitool30,
     "ezsubxiaoali.ezsub.com": ezsub,

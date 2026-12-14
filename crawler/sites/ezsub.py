@@ -5,6 +5,8 @@ from bs4 import BeautifulSoup
 
 from config import Log
 
+from .common import is_challenge_page
+
 log = logging.getLogger(Log.LOG_NAME)
 
 CARD = 'a[class*="ProductCard"]'
@@ -40,14 +42,9 @@ def parse_list(html: str, source: str) -> list[dict]:
     return records
 
 
-def _is_challenge(html: str) -> bool:
-    head = (html or "")[:4000].lower()
-    return any(marker in head for marker in ("just a moment", "cf-chl", "请稍候", "正在进行安全验证"))
-
-
 def parse_detail(html: str) -> str:
     # 仅解析服务端已渲染的内容；挑战页直接返回约定值，不做任何绕过
-    if _is_challenge(html):
+    if is_challenge_page(html):
         return "blocked"
     soup = BeautifulSoup(html, "lxml")
     parts = []

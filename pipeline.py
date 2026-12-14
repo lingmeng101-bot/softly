@@ -67,6 +67,110 @@ def _detail_stale(fetched_at: str | None) -> bool:
     return datetime.now() - stamp >= timedelta(days=days)
 
 
+def _decode_page(res) -> tuple[str, Any]:
+    """按响应判定格式：json 尝试解码，失败则回落 html；xml 交给 lxml 当 html 解析。"""
+    kind = sniff(res)
+    payload = res.text
+    if kind == "json":
+        try:
+            payload = res.json()
+        except Exception as e:
+            log.warning("自称 json 但解析失败，按 html 处理: %s", e)
+            kind = "html"
+    return kind, payload
+
+
+async def _process_item(
+    item,
+    *,
+    target,
+    conn,
+    mod,
+    access_status: str,
+    error_msg: str | None,
+    stats: CrawlStats,
+    seen: set[str],
+    fetch_route,
+) -> None:
+    """处理一条列表条目：校验 → 查重 → （可选）抓详情 → 入库与计数。
+
+    单条失败不向上冒泡（缺字段 / 入库失败只记 bad）。
+    """
+    row = as_dict(item)
+    link = as_text(row.get("url")).strip()
+    title = as_text(row.get("title")).strip()
+    if not link or not title:
+        stats.bad += 1
+        return
+    key = dedup_key(link)
+    content = as_text(row.get("content"))
+    chash = content_hash(title, content)
+    old_hash, old_status, old_fetched = saved_state(conn, key)
+    if key in seen:
+        stats.skipped += 1
+        return
+    # fetch_detail 模式下 content_hash 来自详情页正文，与列表页计算结果不一致；
+    # 因此改为按 URL 是否存在且状态正常判重，避免重复抓取详情页
+    if target.fetch_detail:
+        skip = old_hash is not None and old_status not in RETRYABLE and not _detail_stale(old_fetched)
+    else:
+        skip = old_hash == chash and old_status not in RETRYABLE
+    if skip:
+        stats.skipped += 1
+        return
+    seen.add(key)
+
+    item_status, item_err = access_status, error_msg
+    # 详情页仅对新条目抓取；站点未实现 parse_detail 时跳过
+    if target.fetch_detail:
+        detail_fn = getattr(mod, "parse_detail", None)
+        if detail_fn:
+            try:
+                d = await fetch(link, route=fetch_route)
+                detail_text = detail_fn(d.res.text)
+                if detail_text == "blocked":
+                    item_status = "blocked"
+                    content = ""
+                    item_err = item_err or "详情页被拦（返回系统提示页）"
+                elif detail_text:
+                    content = detail_text
+                else:
+                    # 抓取成功但无正文：标记 empty，下次重试
+                    item_status = "empty"
+                    item_err = item_err or "详情页没解析出正文"
+            except Exception as e:
+                # 详情页失败不得标记 normal，否则会被判重跳过
+                item_status = "empty"
+                item_err = f"详情页抓取失败: {type(e).__name__}"
+                log.warning("详情页失败 url=%s (%s)", link, e)
+        chash = content_hash(title, content)
+
+    try:
+        save_article(
+            conn,
+            source=host_of(link),
+            url=link,
+            publish_time=as_text(row.get("publish_time")) or None,
+            title=title,
+            summary=as_text(row.get("summary")) or None,
+            content=content,
+            access_status=item_status,
+            dedup_key=key,
+            content_hash=chash,
+            error_msg=item_err,
+        )
+        if item_status == "blocked":
+            stats.blocked += 1
+            log.warning("  [!] %s 【%s】%s", host_of(link), row.get("publish_time") or "-", title[:30])
+        else:
+            stats.added += 1
+            log.info("  [+] %s 【%s】%s", host_of(link), row.get("publish_time") or "-", title[:30])
+    except sqlite3.Error as e:
+        # 单条入库失败不中断当前目标
+        stats.bad += 1
+        log.exception("入库失败 url=%s (%s)", link, e)
+
+
 async def crawl_and_save(target, conn, route=None) -> CrawlStats:
     stats = CrawlStats()
     url = target.url
@@ -95,25 +199,17 @@ async def crawl_and_save(target, conn, route=None) -> CrawlStats:
 
         log.info("[list %d/%d] tier=%s %s", page + 1, cap, f.tier, url)
         res = f.res
-        kind = sniff(res)
-        payload = res.text
+        kind, payload = _decode_page(res)
         access_status, error_msg = "normal", None
         allow_downgrade = True
 
-        if kind == "json":
-            try:
-                payload = res.json()
-            except Exception as e:
-                log.warning("自称 json 但解析失败，按 html 处理: %s", e)
-                kind = "html"
-        elif kind == "xml":
+        if kind == "xml":
             # xml 交由 lxml 解析，按 html 处理
             pass
-        else:
-            if kind == "text":
-                log.warning("不支持的内容类型 text，跳过: %s", url)
-                stats.bad += 1
-                break
+        elif kind == "text":
+            log.warning("不支持的内容类型 text，跳过: %s", url)
+            stats.bad += 1
+            break
 
         # 接口级错误在解析前统一判断，各解析器无需重复实现
         if isinstance(payload, (dict, list)):
@@ -174,79 +270,17 @@ async def crawl_and_save(target, conn, route=None) -> CrawlStats:
 
         # 最终校验：缺少 url 或 title 的条目不入库
         for item in items:
-            row = as_dict(item)
-            link = as_text(row.get("url")).strip()
-            title = as_text(row.get("title")).strip()
-            if not link or not title:
-                stats.bad += 1
-                continue
-            key = dedup_key(link)
-            content = as_text(row.get("content"))
-            chash = content_hash(title, content)
-            old_hash, old_status, old_fetched = saved_state(conn, key)
-            if key in seen:
-                stats.skipped += 1
-                continue
-            # fetch_detail 模式下 content_hash 来自详情页正文，与列表页计算结果不一致；
-            # 因此改为按 URL 是否存在且状态正常判重，避免重复抓取详情页
-            if target.fetch_detail:
-                skip = old_hash is not None and old_status not in RETRYABLE and not _detail_stale(old_fetched)
-            else:
-                skip = old_hash == chash and old_status not in RETRYABLE
-            if skip:
-                stats.skipped += 1
-                continue
-            seen.add(key)
-
-            item_status, item_err = access_status, error_msg
-            # 详情页仅对新条目抓取；站点未实现 parse_detail 时跳过
-            if target.fetch_detail:
-                detail_fn = getattr(mod, "parse_detail", None)
-                if detail_fn:
-                    try:
-                        d = await fetch(link, route=fetch_route)
-                        detail_text = detail_fn(d.res.text)
-                        if detail_text == "blocked":
-                            item_status = "blocked"
-                            content = ""
-                            item_err = item_err or "详情页被拦（返回系统提示页）"
-                        elif detail_text:
-                            content = detail_text
-                        else:
-                            # 抓取成功但无正文：标记 empty，下次重试
-                            item_status = "empty"
-                            item_err = item_err or "详情页没解析出正文"
-                    except Exception as e:
-                        # 详情页失败不得标记 normal，否则会被判重跳过
-                        item_status = "empty"
-                        item_err = f"详情页抓取失败: {type(e).__name__}"
-                        log.warning("详情页失败 url=%s (%s)", link, e)
-                chash = content_hash(title, content)
-
-            try:
-                save_article(
-                    conn,
-                    source=host_of(link),
-                    url=link,
-                    publish_time=as_text(row.get("publish_time")) or None,
-                    title=title,
-                    summary=as_text(row.get("summary")) or None,
-                    content=content,
-                    access_status=item_status,
-                    dedup_key=key,
-                    content_hash=chash,
-                    error_msg=item_err,
-                )
-                if item_status == "blocked":
-                    stats.blocked += 1
-                    log.warning("  [!] %s 【%s】%s", host_of(link), row.get("publish_time") or "-", title[:30])
-                else:
-                    stats.added += 1
-                    log.info("  [+] %s 【%s】%s", host_of(link), row.get("publish_time") or "-", title[:30])
-            except sqlite3.Error as e:
-                # 单条入库失败不中断当前目标
-                stats.bad += 1
-                log.exception("入库失败 url=%s (%s)", link, e)
+            await _process_item(
+                item,
+                target=target,
+                conn=conn,
+                mod=mod,
+                access_status=access_status,
+                error_msg=error_msg,
+                stats=stats,
+                seen=seen,
+                fetch_route=fetch_route,
+            )
 
         commit_db(conn)
 
